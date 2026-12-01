@@ -21,7 +21,10 @@
 """
 
 import logging
+import time
 from datetime import date
+
+from ....config.constant import TASK_TYPE_REPORT_LEGACY_SCHEMA
 
 from ...models.task_type_report import (
     COMMON_METRIC_FIELDS,
@@ -115,6 +118,11 @@ EXPECTED_COMBOS = (
     "org_frs_skill",
     "manager_skill",
 )
+# 表未升级时只有原来七个组合，避免 /status 一直报 org_frs 缺失。
+LEGACY_EXPECTED_COMBOS = tuple(
+    combo for combo in EXPECTED_COMBOS
+    if combo not in ("org_frs", "org_frs_skill")
+)
 # 每个组合真正有值的维度列；其余维度列在落盘表里是空串，出参要还原成 null。
 COMBO_DIM_COLUMNS = {
     "overall": (),
@@ -168,12 +176,63 @@ SNAPSHOT_LOGICAL_COLUMNS = (
 SNAPSHOT_SOURCE_COLUMNS = tuple(
     _physical_column(column) for column in SNAPSHOT_LOGICAL_COLUMNS
 )
+# 2026-11-23 迭代新增列。表升级是渐进过程：列还没上线时整份下线新增能力，
+# 报表仍按改造前的口径可用（权限人数回退实时计算、org_type 只有零专、
+# 导出不带新两列），避免 "Unknown column" 把整个接口打 500。
+ADVANCED_COLUMNS = (
+    "auth_manager_cnt",
+    "new_task_manager_cnt",
+    "total_execute_job",
+    "frs_brn_org_id",
+    "frs_brn_org_nm",
+)
+# 未升级时不下发的逻辑列。
+LEGACY_LOGICAL_COLUMNS = tuple(
+    column for column in SNAPSHOT_LOGICAL_COLUMNS
+    if column not in ADVANCED_COLUMNS
+)
+# 探测结果缓存：DDL 上线后不重启也能自动启用新列。
+SCHEMA_PROBE_TTL_SECONDS = 300.0
+_schema_probe: dict = {"at": 0.0, "advanced": False}
 
 
-def snapshot_columns(combo: str | None = None) -> str:
+async def advanced_columns_available(db) -> bool:
+    """现场表是否已经加上本次迭代的新列。
+
+    用 ``LIMIT 0`` 探一下列是否存在：不返回行、不扫数据，列缺失时
+    报 ``Unknown column``，此时按「未升级」处理（失败安全）。
+    探测结果缓存 ``SCHEMA_PROBE_TTL_SECONDS`` 秒，避免每个请求多一次查询。
+    ``MONITOR_TASK_TYPE_REPORT_LEGACY_SCHEMA=true`` 可人工强制锁定为未升级。
+    """
+    if TASK_TYPE_REPORT_LEGACY_SCHEMA:
+        return False
+    now = time.monotonic()
+    if now - _schema_probe["at"] < SCHEMA_PROBE_TTL_SECONDS:
+        return _schema_probe["advanced"]
+    try:
+        await db.fetch_all(
+            f"SELECT {', '.join(ADVANCED_COLUMNS)} "
+            f"FROM {SNAPSHOT_TABLE} LIMIT 0"
+        )
+        advanced = True
+    except Exception:  # pylint: disable=broad-except
+        # 列缺失或权限不足都按未升级处理：宁可少两个新指标，也不能让报表不可用。
+        advanced = False
+    if _schema_probe["advanced"] != advanced:
+        logger.warning(
+            "task_type_report_schema_advanced=%s（未升级时新增字段返回 null、"
+            "org_type 只支持零专、导出不带新两列）",
+            advanced,
+        )
+    _schema_probe.update(at=now, advanced=advanced)
+    return advanced
+
+
+def snapshot_columns(combo: str | None = None, advanced: bool = True) -> str:
     """SELECT 列集合；org_id/org_nm 的物理列随组合在零专/综合支行间切换。"""
+    logical = SNAPSHOT_LOGICAL_COLUMNS if advanced else LEGACY_LOGICAL_COLUMNS
     return ", ".join(
-        _select_column(column, combo) for column in SNAPSHOT_LOGICAL_COLUMNS
+        _select_column(column, combo) for column in logical
     )
 # 兼容响应中的 batch：按快照表日期聚合；ready 只表示已有行，不表示装载完成。
 # 只做 COUNT(*)：它和 dw_dat_dt/source_id 一起都在主键里，能走覆盖索引。
@@ -514,9 +573,15 @@ def order_clause(combo: str) -> str:
 
 
 async def _fetch_rows(
-    db, where: str, values: list, combo: str, limit: int | None, offset: int
+    db,
+    where: str,
+    values: list,
+    combo: str,
+    limit: int | None,
+    offset: int,
+    advanced: bool = True,
 ) -> list[dict]:
-    columns = snapshot_columns(combo)
+    columns = snapshot_columns(combo, advanced)
     if combo.endswith("_skill"):
         columns = columns.replace("skill_cnt, ", "")
     if combo in ("manager", "manager_skill"):
@@ -548,16 +613,19 @@ async def _collect_rows(
     values: list,
     combo: str,
     max_rows: int,
+    advanced: bool = True,
 ) -> tuple[list[dict], int, bool]:
     """分页时取当前页并返回总数；否则取全量并在超过上限时截断。"""
     if params.page is not None:
         offset = (params.page - 1) * params.page_size
         rows = await _fetch_rows(
-            db, where, values, combo, params.page_size, offset
+            db, where, values, combo, params.page_size, offset, advanced
         )
         total = await _count_rows(db, where, values)
         return rows, total, False
-    rows = await _fetch_rows(db, where, values, combo, max_rows + 1, 0)
+    rows = await _fetch_rows(
+        db, where, values, combo, max_rows + 1, 0, advanced
+    )
     truncated = len(rows) > max_rows
     if truncated:
         rows = rows[:max_rows]
@@ -646,6 +714,73 @@ async def _fetch_snapshot_options(
     )
 
 
+def _permission_dim_columns(combo: str) -> list[str]:
+    """权限人数按名单维度统计，技能明细沿用其汇总维度。"""
+    dims = COMBO_DIM_COLUMNS[combo]
+    return [
+        column
+        for column in ("first_bbk_id", "org_id", "user_id")
+        if column in dims
+    ]
+
+
+def _permission_key(record, combo: str) -> tuple:
+    return tuple(
+        str(record.get(column) or "")
+        for column in _permission_dim_columns(combo)
+    )
+
+
+async def _fetch_permission_counts(
+    db,
+    batch: dict,
+    source_id: str,
+    combo: str,
+    filters: dict,
+) -> dict[tuple, int]:
+    """表未升级时的回退：按改造前口径实时统计有权限客户经理人数。
+
+    以当前 source 下的定时任务去重后为左表，LEFT JOIN 跑数当天的名单
+    （``jkh_user_inf``），与 ``auth_manager_cnt`` 落盘前的口径一致。
+    只在 ``advanced_columns_available`` 为假时调用。
+    """
+    sync_date = str(batch.get("sync_date") or "").strip()
+    if not sync_date:
+        return {}
+    columns = _permission_dim_columns(combo)
+    select_dims = ", ".join(f"r.{column}" for column in columns)
+    clauses: list[str] = []
+    values: list = [source_id, sync_date]
+    if filters.get("first_bbk_id"):
+        clauses.append("r.first_bbk_id = %s")
+        values.append(filters["first_bbk_id"])
+    if filters.get("org_id"):
+        clauses.append("r.org_id = %s")
+        values.append(filters["org_id"])
+    if filters.get("user_id"):
+        clauses.append("r.user_id = %s")
+        values.append(filters["user_id"])
+    group_by = f" GROUP BY {', '.join(columns)}" if columns else ""
+    dims_select = select_dims or "'' AS dummy"
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = await db.fetch_all(
+        f"SELECT {dims_select}, "
+        "COUNT(DISTINCT r.user_id) AS permission_manager_count "
+        "FROM (SELECT DISTINCT tenant_id FROM swe_cron_jobs "
+        "WHERE status <> 'deleted' AND source_id = %s) i "
+        "LEFT JOIN jkh_user_inf r "
+        "ON i.tenant_id = r.user_id AND r.sync_date = %s "
+        "AND r.user_id <> '' "
+        f"{where}{group_by}",
+        tuple(values),
+    )
+    counts: dict[tuple, int] = {}
+    for row in rows:
+        key = tuple(str(row.get(column) or "") for column in columns)
+        counts[key] = _int(row.get("permission_manager_count"))
+    return counts
+
+
 def _row_dimensions(record: dict, dims: tuple[str, ...]) -> dict:
     """还原组合内的维度字段，不适用维度置 null。"""
     has_bbk = "first_bbk_id" in dims
@@ -666,26 +801,40 @@ def _row_dimensions(record: dict, dims: tuple[str, ...]) -> dict:
     )
 
 
-def _to_row(record: dict, combo: str) -> TaskTypeReportRow:
-    """落盘行还原成接口行：不适用维度（'ALL' 或组合维度之外的列）置 null。"""
+def _to_row(
+    record: dict,
+    combo: str,
+    advanced: bool = True,
+    permission_counts: dict | None = None,
+) -> TaskTypeReportRow:
+    """落盘行还原成接口行：不适用维度（'ALL' 或组合维度之外的列）置 null。
+
+    ``advanced=False``（现场表还没加新列）时：
+    - 有权限客户经理人数回退到改造前的实时口径（``permission_counts``）；
+    - 有推送任务客户经理人数、总推送任务数返回 null。
+    """
     dims = COMBO_DIM_COLUMNS[combo]
     has_user = "user_id" in dims
     has_skill = "skill_id" in dims
     task_type = str(record.get("task_type") or "")
+    if has_skill or has_user:
+        permission_manager_count = None
+    elif advanced:
+        permission_manager_count = _int(record.get("auth_manager_cnt"))
+    else:
+        permission_manager_count = _int(
+            (permission_counts or {}).get(_permission_key(record, combo))
+        )
     return TaskTypeReportRow(
         **_row_dimensions(record, dims),
         **_common_metrics(record),
         task_type=task_type,
         task_type_name=TASK_TYPE_LABELS.get(task_type, task_type),
         skill_count=None if has_skill else _int(record.get("skill_cnt")),
-        permission_manager_count=(
-            None
-            if has_skill or has_user
-            else _int(record.get("auth_manager_cnt"))
-        ),
+        permission_manager_count=permission_manager_count,
         new_task_manager_count=(
             None
-            if has_skill or has_user or combo == "overall"
+            if not advanced or has_skill or has_user or combo == "overall"
             else _optional_int(record.get("new_task_manager_cnt"))
         ),
         active_manager_count=(
@@ -701,7 +850,7 @@ def _to_row(record: dict, combo: str) -> TaskTypeReportRow:
         ),
         total_execute_job=(
             None
-            if combo == "overall" or task_type != "push_plan"
+            if not advanced or combo == "overall" or task_type != "push_plan"
             else _int(record.get("total_execute_job"))
         ),
         suc_execute_job=_int(record.get("suc_execute_job")),
@@ -804,6 +953,10 @@ class TaskTypeSnapshotService:
         """主查询：批次校验 → 范围校验 → 过滤分页 → 行装配。"""
         params = enforce_branch(params, bbk_id)
         db = report_db()
+        advanced = await advanced_columns_available(db)
+        if not advanced and params.org_type != "zero_special":
+            # 表没升级：综合支行下线，按零专口径出数，保证页面可用。
+            params = params.model_copy(update={"org_type": "zero_special"})
         combo = combo_of(params)
         batch = _require_ready(
             await _load_batch(db, params.end_date, source_id),
@@ -826,11 +979,23 @@ class TaskTypeSnapshotService:
             )
         where, values = build_filters(params, source_id, combo, filters)
         rows, total, truncated = await _collect_rows(
-            db, params, where, values, combo, max_rows
+            db, params, where, values, combo, max_rows, advanced
         )
         filters = dict(filters)
         filters["user_id"] = params.user_id
-        items = [_to_row(row, combo) for row in rows]
+        permission_counts: dict = {}
+        if not advanced and not params.skill_detail and params.group_by not in (
+            "manager",
+            "skill",
+        ):
+            # 表还没加 auth_manager_cnt：回退到改造前的实时统计。
+            permission_counts = await _fetch_permission_counts(
+                db, batch, source_id, combo, filters
+            )
+        items = [
+            _to_row(row, combo, advanced, permission_counts)
+            for row in rows
+        ]
         return build_response(
             params=params,
             source_id=source_id,
@@ -879,9 +1044,11 @@ class TaskTypeSnapshotService:
     async def get_status(
         self, params: SnapshotReportParams, source_id: str, bbk_id: str
     ) -> SnapshotStatusResponse:
-        """批次就绪情况与七个组合的行数，供调度和运维核对出仓是否完整。"""
+        """批次就绪情况与组合行数，供调度和运维核对出仓是否完整。"""
         enforce_branch(params, bbk_id)
         db = report_db()
+        advanced = await advanced_columns_available(db)
+        expected = EXPECTED_COMBOS if advanced else LEGACY_EXPECTED_COMBOS
         batch = _require_ready(
             await _load_batch(db, params.end_date, source_id),
             params.end_date,
@@ -905,7 +1072,7 @@ class TaskTypeSnapshotService:
             batch=_batch_info(batch),
             combo_counts=counts,
             missing_combos=[
-                combo for combo in EXPECTED_COMBOS if combo not in present
+                combo for combo in expected if combo not in present
             ],
         )
 
@@ -922,6 +1089,10 @@ class TaskTypeSnapshotService:
                 422, "report_branch_required", "查询支行选项必须指定分行。"
             )
         db = report_db()
+        advanced = await advanced_columns_available(db)
+        if not advanced:
+            # 表没升级：综合支行下线，下拉统一按零专支行返回。
+            params = params.model_copy(update={"org_type": "zero_special"})
         if params.kind == "skills":
             return await _fetch_skill_options(db, params, source_id)
         if params.kind == "branches":
@@ -942,6 +1113,10 @@ class TaskTypeSnapshotService:
             id_column=_physical_column("org_id", combo),
             name_column=_physical_column("org_nm", combo),
         )
+
+    async def schema_advanced(self) -> bool:
+        """当前库是否已具备本次迭代的新列（供导出裁剪列集合）。"""
+        return await advanced_columns_available(report_db())
 
 
 def get_task_type_snapshot_service() -> TaskTypeSnapshotService:

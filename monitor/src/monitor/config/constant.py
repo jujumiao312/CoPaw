@@ -149,6 +149,13 @@ DB_MAX_CONN = EnvVarLoader.get_int("MONITOR_DB_MAX_CONN", 10, min_value=1)
 # 生产库通常已经由 DBA 建好表，Monitor 启动时不应默认执行 CREATE。
 DB_INIT_TABLES = EnvVarLoader.get_bool("MONITOR_DB_INIT_TABLES", False)
 
+# 任务类型报表落盘表（swe_rm_claw_list_ind_stat）还没升级到最新结构时，
+# 强制按改造前的口径出数（不读新增列、无综合支行、导出不带新两列）。
+# 默认由程序自动探测列是否存在，只有需要人工锁定时才置 true。
+TASK_TYPE_REPORT_LEGACY_SCHEMA = EnvVarLoader.get_bool(
+    "MONITOR_TASK_TYPE_REPORT_LEGACY_SCHEMA", False
+)
+
 # ============================================================
 # 监控配置
 # ============================================================

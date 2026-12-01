@@ -121,14 +121,21 @@ def column_labels(
     *,
     snapshot: bool = False,
     org_type: str = "zero_special",
+    advanced: bool = True,
 ) -> list[tuple[str, str]]:
-    """按对应报表取列，只保留该维度与该任务类型真实产出的字段。"""
+    """按对应报表取列，只保留该维度与该任务类型真实产出的字段。
+
+    ``advanced=False``（现场表还没加新列）时不导出本次迭代新增的两列，
+    表头也固定用「网点号/网点名称」。
+    """
     fields = list(DIMENSION_COLUMNS[group_by])
     if skill_detail:
         fields.extend(SKILL_COLUMNS)
     fields.append("task_type_name")
     missing = missing_metrics(task_type)
     metrics = list(METRIC_COLUMNS)
+    if not advanced:
+        missing.update(("new_task_manager_count", "total_execute_job"))
     if snapshot:
         if skill_detail or group_by == "skill":
             missing.update(("skill_count", "permission_manager_count"))
@@ -149,7 +156,7 @@ def column_labels(
     if snapshot:
         fields.extend(COMMON_METRIC_FIELDS)
     labels = [(field, LABELS[field]) for field in fields]
-    if snapshot and org_type == "frs" and group_by == "org":
+    if snapshot and advanced and org_type == "frs" and group_by == "org":
         labels = [
             (field, FRS_ORG_LABELS.get(field, label))
             for field, label in labels
@@ -177,7 +184,9 @@ def _row_value(row, field):
     return TASK_TYPE_LABELS.get(getattr(row, "task_type"), getattr(row, field))
 
 
-def export_task_type_report(report, task_type: str) -> bytes:
+def export_task_type_report(
+    report, task_type: str, *, advanced: bool = True
+) -> bytes:
     if len(report.items) > MAX_EXPORT_ROWS:
         raise ReportError(
             413,
@@ -195,6 +204,7 @@ def export_task_type_report(report, task_type: str) -> bytes:
         task_type,
         snapshot=report.consistency == "snapshot",
         org_type=org_type,
+        advanced=advanced,
     )
     workbook = Workbook(write_only=True)
     sheet = workbook.create_sheet(

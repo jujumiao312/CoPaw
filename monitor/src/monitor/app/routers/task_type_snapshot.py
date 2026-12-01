@@ -158,8 +158,13 @@ async def task_type_snapshot_export(
             ),
             timeout=REPORT_TIMEOUT_SECONDS,
         )
+        # 现场表还没加新列时，导出列集合也要跟着收窄，否则会拿到全 null 列。
+        advanced = await service.schema_advanced()
         content = await run_in_threadpool(
-            export_task_type_report, report, params.task_type
+            export_task_type_report,
+            report,
+            params.task_type,
+            advanced=advanced,
         )
         filename = quote(
             f"Claw报表_{report.start_date}_{report.end_date}.xlsx"

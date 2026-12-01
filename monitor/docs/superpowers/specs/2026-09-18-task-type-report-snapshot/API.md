@@ -62,6 +62,30 @@
 
 起止日不查 `stat_start_dt` / `stat_end_dt` 列：按 DDL 约定这两列由 `dw_dat_dt` 推导（`stat_start_dt` = 当月 1 号，`stat_end_dt` = `dw_dat_dt`），服务端直接由 `dw_dat_dt` 计算出参。原实现的 `MIN(stat_start_dt)` / `MAX(stat_end_dt)` 会让聚合按索引逐行回表读宽行（本表 100+ 指标列，单行约 1KB），单日快照几十万行时是该接口的慢 SQL 主因（实测同规模数据覆盖索引约快 9 倍）。
 
+### 2.1 表未升级时的自动降级（重要）
+
+本次迭代新增的 5 列可能晚于代码上线。服务启动后首次报表请求会用
+`SELECT <新列> FROM swe_rm_claw_list_ind_stat LIMIT 0` 探测列是否存在（不返回行、不扫数据），
+结果缓存 300 秒；缺失时**整份下线新增能力**，保证老功能照常可用：
+
+| 能力 | 表已升级 | 表未升级（降级） |
+| --- | --- | --- |
+| SELECT 列集合 | 含 `auth_manager_cnt` / `new_task_manager_cnt` / `total_execute_job` | 不查这三列（避开 `Unknown column` 导致 500） |
+| `permission_manager_count` | 读 `auth_manager_cnt` | 回退到改造前的实时口径（`swe_cron_jobs` + `jkh_user_inf`） |
+| `new_task_manager_count` / `total_execute_job` | 按规则返回 | 恒为 `null`（前端渲染 `—`） |
+| `org_type` | `zero_special` / `frs` 双轨 | 强制按 `zero_special`（`org` / `org_skill`），`frs` 不报错、不返回空 |
+| `options?kind=orgs&org_type=frs` | 读 `org_frs` 的 `frs_brn_org_id` | 仍按 `org` 的 `brn_org_id` 返回 |
+| 导出 | 新增两列 + 综合支行表头 | 不带新两列，表头固定「网点号/网点名称」 |
+| `/task-type/status` | `EXPECTED_COMBOS` 9 个 | 只看 7 个（不误报 `org_frs` 缺失） |
+| `/task-type/dates` | 不受影响 | 不受影响 |
+
+DDL 上线后无需重启：探测缓存过期即自动切回全量能力（日志打印
+`task_type_report_schema_advanced=true/false` 只在状态变化时出现）。
+需要人工锁定为降级模式时可设 `MONITOR_TASK_TYPE_REPORT_LEGACY_SCHEMA=true`。
+
+> 注：新列已存在但装载作业还没回填数据时，`permission_manager_count` 会读到 `NULL` → 返回 0；
+> 此阶段可临时打开上面的 legacy 开关，改为实时口径。
+
 ## 3. 主查询 GET /task-type
 
 ### 3.1 请求参数

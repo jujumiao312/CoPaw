@@ -4,6 +4,7 @@
   "MONITOR_DB_USER": "root",
   "MONITOR_DB_ACCESS": "",
   "MONITOR_DB_NAME": "monitor",
+  "MONITOR_TASK_TYPE_REPORT_LEGACY_SCHEMA": "false",
   "MONITOR_LOG_LEVEL": "info",
   "MONITOR_ENV": "prd",
   "MONITOR_OPENAPI_DOCS": "false",

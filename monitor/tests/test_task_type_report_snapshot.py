@@ -23,8 +23,11 @@ from monitor.app.models.task_type_report import (
 )
 from monitor.app.models.task_type_snapshot import SnapshotReportParams
 from monitor.app.services.cron import task_type_report as cron_report
+from monitor.app.services.report import task_type_snapshot as snapshot_module
 from monitor.app.services.report.task_type_snapshot import (
+    ADVANCED_COLUMNS,
     EXPECTED_COMBOS,
+    LEGACY_EXPECTED_COMBOS,
     SNAPSHOT_SOURCE_COLUMNS,
     TaskTypeSnapshotService,
     combo_of,
@@ -252,6 +255,27 @@ def env(monkeypatch):
     row_count = seed(raw)
     connection = SqliteConnection(raw)
     monkeypatch.setattr(cron_report, "get_db_connection", lambda: connection)
+    # 列探测结果是模块级缓存，每个用例重新探一次，避免用例间互相影响。
+    monkeypatch.setattr(
+        snapshot_module, "_schema_probe", {"at": 0.0, "advanced": False}
+    )
+    yield SimpleNamespace(raw=raw, connection=connection, row_count=row_count)
+    raw.close()
+
+
+@pytest.fixture
+def legacy_env(monkeypatch):
+    """现场表还没加 2026-11-23 迭代的 5 个新列时的环境。"""
+    raw = sqlite3.connect(":memory:")
+    row_count = seed(raw)
+    for column in ADVANCED_COLUMNS:
+        raw.execute(f"ALTER TABLE swe_rm_claw_list_ind_stat DROP COLUMN {column}")
+    raw.commit()
+    connection = SqliteConnection(raw)
+    monkeypatch.setattr(cron_report, "get_db_connection", lambda: connection)
+    monkeypatch.setattr(
+        snapshot_module, "_schema_probe", {"at": 0.0, "advanced": False}
+    )
     yield SimpleNamespace(raw=raw, connection=connection, row_count=row_count)
     raw.close()
 
@@ -1902,3 +1926,193 @@ async def test_batch_aggregate_does_not_read_wide_stat_columns(env):
     assert report.batch.row_total == env.row_count
     assert report.batch.stat_start_dt.isoformat() == "2026-09-01"
     assert report.batch.stat_end_dt.isoformat() == DATE
+
+
+@pytest.mark.asyncio
+async def test_legacy_schema_report_keeps_working(legacy_env):
+    """表还没加新列时：报表照常出数，新指标为 null，权限人数回退实时口径。"""
+    advanced = await snapshot_module.advanced_columns_available(
+        legacy_env.connection
+    )
+    assert advanced is False
+    report = await service().get_report(
+        params(group_by="org", task_type="push_plan"), "S", "100"
+    )
+    assert report.rpt_combo == "org"
+    assert report.total == 2
+    for row in report.items:
+        # 新列不存在 → 两个新增指标不下发
+        assert row.new_task_manager_count is None
+        assert row.total_execute_job is None
+        # 有权限客户经理人数回退到 swe_cron_jobs + jkh_user_inf 的实时口径
+        assert row.permission_manager_count == 1
+        assert row.org_id == "01"
+        assert row.suc_execute_job == 3
+    overall = await service().get_report(params(), "S", "100")
+    # overall 没有分维度，回退口径等同于整来源去重人数（alice + bob）
+    assert {row.permission_manager_count for row in overall.items} == {2}
+    manager = await service().get_report(
+        params(group_by="manager"), "S", "100"
+    )
+    assert all(row.permission_manager_count is None for row in manager.items)
+
+
+@pytest.mark.asyncio
+async def test_legacy_schema_org_type_falls_back_to_zero_special(legacy_env):
+    """表没升级时 org_type=frs 不允许打到 org_frs，按零专口径出数。"""
+    report = await service().get_report(
+        params(group_by="org", org_type="frs", task_type="push_plan"),
+        "S",
+        "100",
+    )
+    assert report.rpt_combo == "org"
+    assert {row.org_id for row in report.items} == {"01"}
+    # 诊断也保持零专，不会去读 frs_brn_org_nm
+    drill = await service().get_report(
+        params(
+            group_by="org",
+            org_type="frs",
+            skill_detail=True,
+            task_type="push_plan",
+        ),
+        "S",
+        "100",
+    )
+    assert drill.rpt_combo == "org_skill"
+
+
+@pytest.mark.asyncio
+async def test_legacy_schema_options_ignore_org_type(legacy_env):
+    orgs = await service().get_options(
+        ReportOptionsParams(
+            end_date=DATE_VALUE,
+            kind="orgs",
+            first_bbk_id="001",
+            org_type="frs",
+        ),
+        "S",
+        "100",
+    )
+    assert [item.value for item in orgs.items] == ["01"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_schema_status_expects_seven_combos(legacy_env):
+    assert len(LEGACY_EXPECTED_COMBOS) == 7
+    status = await service().get_status(params(), "S", "100")
+    # 不会因为缺 org_frs 系列组合而误报
+    assert status.missing_combos == ["org_skill"]
+    assert all(
+        item.rpt_combo not in ("org_frs", "org_frs_skill")
+        for item in status.combo_counts
+    )
+
+
+@pytest.mark.asyncio
+async def test_legacy_schema_export_drops_new_columns(legacy_env):
+    response = await request(
+        path=f"{BASE_URL}/export",
+        query={
+            "end_date": DATE,
+            "group_by": "org",
+            "org_type": "frs",
+            "task_type": "push_plan",
+        },
+    )
+    assert response.status_code == 200
+    sheet = load_workbook(BytesIO(response.content)).active
+    headers = [cell.value for cell in sheet[1]]
+    assert "有推送任务客户经理人数" not in headers
+    assert "总推送任务数" not in headers
+    # frs 下线 → 表头仍是网点号/网点名称
+    assert "网点号" in headers and "综合支行号" not in headers
+    # 老的权限人数列仍在，且有值（实时回退口径）
+    assert "有权限客户经理数" in headers
+    column = headers.index("有权限客户经理数") + 1
+    assert sheet.cell(2, column).value == 1
+
+
+@pytest.mark.asyncio
+async def test_schema_probe_picks_up_ddl_upgrade(legacy_env):
+    """探测结果带 TTL：DDL 上线后不需要重启就会切回新列。"""
+    db = legacy_env.connection
+    assert await snapshot_module.advanced_columns_available(db) is False
+    for column, ddl in (
+        ("auth_manager_cnt", "BIGINT DEFAULT NULL"),
+        ("new_task_manager_cnt", "BIGINT DEFAULT NULL"),
+        ("total_execute_job", "BIGINT NOT NULL DEFAULT 0"),
+        ("frs_brn_org_id", "TEXT DEFAULT ''"),
+        ("frs_brn_org_nm", "TEXT DEFAULT ''"),
+    ):
+        legacy_env.raw.execute(
+            f"ALTER TABLE swe_rm_claw_list_ind_stat ADD COLUMN {column} {ddl}"
+        )
+    legacy_env.raw.commit()
+    # 缓存未过期时仍读旧结论
+    assert await snapshot_module.advanced_columns_available(db) is False
+    snapshot_module._schema_probe["at"] = 0.0  # 模拟 TTL 过期
+    assert await snapshot_module.advanced_columns_available(db) is True
+
+
+@pytest.mark.asyncio
+async def test_legacy_schema_env_switch_forces_fallback(env, monkeypatch):
+    """MONITOR_TASK_TYPE_REPORT_LEGACY_SCHEMA=true 时即使列都在也按老口径出数。"""
+    monkeypatch.setattr(
+        snapshot_module, "TASK_TYPE_REPORT_LEGACY_SCHEMA", True
+    )
+    monkeypatch.setattr(
+        snapshot_module, "_schema_probe", {"at": 0.0, "advanced": False}
+    )
+    assert (
+        await snapshot_module.advanced_columns_available(env.connection) is False
+    )
+    report = await service().get_report(
+        params(group_by="org", org_type="frs", task_type="push_plan"),
+        "S",
+        "100",
+    )
+    assert report.rpt_combo == "org"
+    assert all(row.new_task_manager_count is None for row in report.items)
+    assert all(row.total_execute_job is None for row in report.items)
+
+
+@pytest.mark.asyncio
+async def test_legacy_schema_all_endpoints_stay_available(legacy_env):
+    """表未升级时五个接口都还能用，SQL 里不出现新增列。"""
+    queries: list[str] = []
+    legacy_env.raw.set_trace_callback(queries.append)
+    report = await request(
+        query={
+            "end_date": DATE,
+            "group_by": "org",
+            "org_type": "frs",
+            "task_type": "push_plan",
+        }
+    )
+    assert report.status_code == 200, report.text
+    body = report.json()
+    assert body["rpt_combo"] == "org"
+    assert all(
+        row["new_task_manager_count"] is None
+        and row["total_execute_job"] is None
+        for row in body["items"]
+    )
+    for column in ADVANCED_COLUMNS:
+        assert all(column not in sql for sql in queries), column
+    listed = await request(path=f"{BASE_URL}/dates")
+    assert listed.status_code == 200
+    assert listed.json()["latest_ready_prt_dt"] == DATE
+    options_response = await request(
+        path=f"{BASE_URL}/options",
+        query={
+            "end_date": DATE,
+            "kind": "orgs",
+            "first_bbk_id": "001",
+            "org_type": "frs",
+        },
+    )
+    assert options_response.status_code == 200
+    assert [item["value"] for item in options_response.json()["items"]] == ["01"]
+    status = await request(path=f"{BASE_URL}/status", query={"end_date": DATE})
+    assert status.status_code == 200
+    assert "org_frs" not in status.json()["missing_combos"]
