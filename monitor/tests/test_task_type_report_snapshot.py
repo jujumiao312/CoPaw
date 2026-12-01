@@ -566,7 +566,7 @@ async def test_dates_and_status(env):
 @pytest.mark.asyncio
 async def test_options_follow_batch_snapshot(env):
     branches = await service().get_options(options("branches"), "S", "100")
-    assert [item.value for item in branches.items] == ["001", "002", "003"]
+    assert [item.value for item in branches.items] == ["001", "002"]
     assert branches.sync_date == DATE
     orgs = await service().get_options(options("orgs", "001"), "S", "100")
     assert [item.value for item in orgs.items] == ["01"]
@@ -727,7 +727,6 @@ async def test_http_dates_status_and_options(env):
     assert [item["value"] for item in options_response.json()["items"]] == [
         "001",
         "002",
-        "003",
     ]
     bad_month = await request(
         path=f"{BASE_URL}/dates", query={"month": "2026-13"}
@@ -869,12 +868,13 @@ async def test_permission_counts_read_auth_manager_cnt(env):
 
 
 @pytest.mark.asyncio
-async def test_options_prefer_requested_roster_date_without_snapshot(env):
+async def test_options_read_snapshot_only(env):
+    """分行/支行选项只读落盘快照表，名单表（jkh_user_inf）不参与。"""
     env.raw.execute(
         "INSERT INTO jkh_user_inf VALUES(?,?,?,?,?,?,?,?)",
         (
             "later",
-            "2026-09-20",
+            DATE,
             "004",
             "04",
             "新分行",
@@ -884,64 +884,29 @@ async def test_options_prefer_requested_roster_date_without_snapshot(env):
         ),
     )
     env.raw.execute("DELETE FROM swe_rm_claw_list_ind_stat")
-    response = await request(
+    branches = await request(
         path=f"{BASE_URL}/options",
         query={"end_date": DATE, "kind": "branches"},
     )
-    assert response.status_code == 200
-    assert response.json()["sync_date"] == DATE
-    assert [item["value"] for item in response.json()["items"]] == [
-        "001",
-        "002",
-        "003",
-    ]
+    assert branches.status_code == 200
+    assert branches.json() == {"sync_date": DATE, "items": []}
+    orgs = await request(
+        path=f"{BASE_URL}/options",
+        query={"end_date": DATE, "kind": "orgs", "first_bbk_id": "004"},
+    )
+    assert orgs.status_code == 200
+    assert orgs.json() == {"sync_date": DATE, "items": []}
 
 
 @pytest.mark.asyncio
-async def test_options_fallback_to_latest_roster_date_and_keep_branch_scope(
-    env,
-):
-    env.raw.execute(
-        "INSERT INTO jkh_user_inf VALUES(?,?,?,?,?,?,?,?)",
-        (
-            "later",
-            "2026-09-20",
-            "004",
-            "04",
-            "新分行",
-            "新支行",
-            "later",
-            "L1",
-        ),
-    )
-    for requested in ("2026-09-16", "2026-09-30"):
-        response = await request(
-            path=f"{BASE_URL}/options",
-            query={"end_date": requested, "kind": "orgs"},
-            headers={"X-Source-Id": "S", "X-Bbk-Id": "004"},
-        )
-        assert response.status_code == 200
-        assert response.json() == {
-            "sync_date": "2026-09-20",
-            "items": [{"value": "04", "label": "新支行"}],
-        }
+async def test_options_orgs_keep_branch_scope(env):
+    """支行选项按分行过滤读快照表；越权分行仍返回 403。"""
     forbidden = await request(
         path=f"{BASE_URL}/options",
         query={"end_date": DATE, "kind": "orgs", "first_bbk_id": "004"},
         headers={"X-Source-Id": "S", "X-Bbk-Id": "001"},
     )
     assert forbidden.status_code == 403
-
-
-@pytest.mark.asyncio
-async def test_options_return_empty_when_roster_has_no_dates(env):
-    env.raw.execute("DELETE FROM jkh_user_inf")
-    response = await request(
-        path=f"{BASE_URL}/options",
-        query={"end_date": DATE, "kind": "branches"},
-    )
-    assert response.status_code == 200
-    assert response.json() == {"sync_date": None, "items": []}
 
 
 @pytest.mark.asyncio
@@ -1891,3 +1856,29 @@ async def test_export_org_frs_uses_frs_headers(env):
     assert "网点名称" not in headers
     assert sheet["C1"].value == "综合支行号"
     assert sheet["D1"].value == "综合支行名称"
+
+
+@pytest.mark.asyncio
+async def test_batch_aggregate_does_not_read_wide_stat_columns(env):
+    """batch/日期汇总只做覆盖索引的 COUNT(*)，起止日由 dw_dat_dt 推导。
+
+    stat_start_dt/stat_end_dt 不在任何索引里，对它做 MIN/MAX 会让聚合逐行回表
+    读宽行（本表 100+ 指标列），单日快照几十万行时就是这条慢 SQL 的主因。
+    """
+    env.raw.execute(
+        "UPDATE swe_rm_claw_list_ind_stat SET stat_start_dt = '1999-01-01', "
+        "stat_end_dt = '1999-12-31'"
+    )
+    queries = []
+    env.raw.set_trace_callback(queries.append)
+    report = await service().get_report(params(), "S", "100")
+    batch_queries = [sql for sql in queries if "AS row_total" in sql]
+    assert batch_queries
+    for sql in batch_queries:
+        assert "COUNT(*)" in sql
+        assert "stat_start_dt" not in sql.split(" FROM ")[0]
+        assert "stat_end_dt" not in sql.split(" FROM ")[0]
+    # 出参起止日仍正确，且不取自被写坏的两列
+    assert report.batch.row_total == env.row_count
+    assert report.batch.stat_start_dt.isoformat() == "2026-09-01"
+    assert report.batch.stat_end_dt.isoformat() == DATE

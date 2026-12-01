@@ -149,10 +149,6 @@ TASK_TYPE_LABELS = {
     "ask_plan": "主动提问",
     "push_other": "推送(仅方案)",
 }
-OPTION_COLUMNS = {
-    "branches": ("first_bbk_id", "first_bbk_nm"),
-    "orgs": ("org_id", "org_nm"),
-}
 TASK_TYPE_ORDER = (
     "CASE job_type WHEN 'push_plan' THEN 1 "
     "WHEN 'ask_plan' THEN 2 ELSE 3 END"
@@ -180,11 +176,15 @@ def snapshot_columns(combo: str | None = None) -> str:
         _select_column(column, combo) for column in SNAPSHOT_LOGICAL_COLUMNS
     )
 # 兼容响应中的 batch：按快照表日期聚合；ready 只表示已有行，不表示装载完成。
+# 只做 COUNT(*)：它和 dw_dat_dt/source_id 一起都在主键里，能走覆盖索引。
+# 不要在这里对 stat_start_dt/stat_end_dt 做 MIN/MAX —— 这两列不在任何索引中，
+# 聚合需要按索引逐行回表读宽行（本表 100+ 指标列，单行约 1KB），
+# 单日快照几十万行时就是这条慢 SQL 的主因。两列都由 dw_dat_dt 推导
+# （见 DDL 注释：stat_start_dt = dw_dat_dt 当月 1 号，stat_end_dt = dw_dat_dt），
+# 由 _stat_window 在 Python 侧回填。
 BATCH_COLUMNS = (
-    "dw_dat_dt AS prt_dt, source_id, "
-    "MIN(stat_start_dt) AS stat_start_dt, "
-    "MAX(stat_end_dt) AS stat_end_dt, dw_dat_dt AS sync_date, "
-    "'ready' AS status, COUNT(*) AS row_total, NULL AS loaded_at"
+    "dw_dat_dt AS prt_dt, source_id, COUNT(*) AS row_total, "
+    "dw_dat_dt AS sync_date, 'ready' AS status, NULL AS loaded_at"
 )
 # 非分页查询一次最多返回的行数；导出走 MAX_EXPORT_ROWS 上限。
 MAX_REPORT_ROWS = 200000
@@ -270,13 +270,24 @@ def _month_bounds(month: str) -> tuple[str, str]:
     return first.isoformat(), following.isoformat()
 
 
+def _stat_window(prt_dt: date) -> dict:
+    """统计区间由 dw_dat_dt 推导：当月 1 号 ~ dw_dat_dt（见 DDL 注释）。"""
+    return {
+        "stat_start_dt": prt_dt.replace(day=1).isoformat(),
+        "stat_end_dt": prt_dt.isoformat(),
+    }
+
+
 async def _load_batch(db, prt_dt: date, source_id: str) -> dict | None:
-    return await db.fetch_one(
+    batch = await db.fetch_one(
         f"SELECT {BATCH_COLUMNS} FROM {SNAPSHOT_TABLE} "
         f"WHERE {_physical_column('prt_dt')} = %s AND source_id = %s "
         "GROUP BY dw_dat_dt, source_id",
         (prt_dt.isoformat(), source_id),
     )
+    if batch is None:
+        return None
+    return {**batch, **_stat_window(prt_dt)}
 
 
 def _require_ready(batch, prt_dt: date, source_id: str) -> dict:
@@ -564,12 +575,15 @@ async def _fetch_skill_options(
     )
 
 
-async def _fetch_frs_org_options(
-    db, params: ReportOptionsParams, source_id: str
+async def _fetch_snapshot_options(
+    db,
+    params: ReportOptionsParams,
+    source_id: str,
+    combo: str,
+    id_column: str,
+    name_column: str,
 ) -> ReportOptionsResponse:
-    """综合支行选项从 org_frs 组合按 frs_brn_org_id 去重，不依赖 jkh_user_inf。"""
-    id_column = _physical_column("org_id", "org_frs")
-    name_column = _physical_column("org_nm", "org_frs")
+    """分行/支行选项从落盘快照表按组合去重，不依赖 jkh_user_inf。"""
     clauses = [
         f"{_physical_column('prt_dt')} = %s",
         "source_id = %s",
@@ -580,7 +594,7 @@ async def _fetch_frs_org_options(
     values: list = [
         params.end_date.isoformat(),
         source_id,
-        COMBO_MAP[("org", False, "frs")],
+        combo,
     ]
     if params.first_bbk_id:
         clauses.append(f"{_physical_column('first_bbk_id')} = %s")
@@ -821,17 +835,20 @@ class TaskTypeSnapshotService:
             "ORDER BY dw_dat_dt DESC LIMIT %s",
             tuple(values + [limit]),
         )
-        items = [
-            SnapshotDateItem(
-                prt_dt=_as_date(row.get("prt_dt")),
-                status=str(row.get("status") or ""),
-                stat_start_dt=_as_date(row.get("stat_start_dt")),
-                stat_end_dt=_as_date(row.get("stat_end_dt")),
-                row_total=_int(row.get("row_total")),
-                loaded_at=row.get("loaded_at"),
+        items = []
+        for row in rows:
+            row_prt_dt = _as_date(row.get("prt_dt"))
+            window = _stat_window(row_prt_dt) if row_prt_dt else {}
+            items.append(
+                SnapshotDateItem(
+                    prt_dt=row_prt_dt,
+                    status=str(row.get("status") or ""),
+                    stat_start_dt=_as_date(window.get("stat_start_dt")),
+                    stat_end_dt=_as_date(window.get("stat_end_dt")),
+                    row_total=_int(row.get("row_total")),
+                    loaded_at=row.get("loaded_at"),
+                )
             )
-            for row in rows
-        ]
         latest = next(
             (item.prt_dt for item in items if item.status.lower() == "ready"),
             None,
@@ -879,7 +896,7 @@ class TaskTypeSnapshotService:
         source_id: str,
         bbk_id: str,
     ) -> ReportOptionsResponse:
-        """分行/支行选项独立于报表快照；优先当天名单，缺失则取最新日期。"""
+        """分行/支行/技能选项全部从落盘快照表取，不再查询 jkh_user_inf。"""
         params = enforce_branch(params, bbk_id)
         if params.kind == "orgs" and params.first_bbk_id is None:
             raise ReportError(
@@ -888,41 +905,23 @@ class TaskTypeSnapshotService:
         db = report_db()
         if params.kind == "skills":
             return await _fetch_skill_options(db, params, source_id)
-        if params.kind == "orgs" and params.org_type == "frs":
-            return await _fetch_frs_org_options(db, params, source_id)
-        roster = await db.fetch_one(
-            "SELECT COALESCE(MAX(CASE WHEN sync_date = %s "
-            "THEN sync_date END), MAX(sync_date)) AS sync_date "
-            "FROM jkh_user_inf WHERE sync_date IS NOT NULL "
-            "AND TRIM(sync_date) <> ''",
-            (params.end_date.isoformat(),),
-        )
-        sync_date = _text(roster.get("sync_date")) if roster else None
-        if sync_date is None:
-            return ReportOptionsResponse(sync_date=None, items=[])
-        id_column, name_column = OPTION_COLUMNS[params.kind]
-        clauses = ["sync_date = %s"]
-        values: list = [sync_date]
-        if params.first_bbk_id:
-            clauses.append("first_bbk_id = %s")
-            values.append(params.first_bbk_id)
-        rows = await db.fetch_all(
-            f"SELECT {id_column} AS value, "
-            f"COALESCE(MIN(NULLIF({name_column}, '')), {id_column}) AS label "
-            f"FROM jkh_user_inf WHERE {' AND '.join(clauses)} "
-            f"AND {id_column} IS NOT NULL AND TRIM({id_column}) <> '' "
-            f"GROUP BY {id_column} ORDER BY {id_column}",
-            tuple(values),
-        )
-        return ReportOptionsResponse(
-            sync_date=sync_date,
-            items=[
-                ReportOption(
-                    value=str(row.get("value") or ""),
-                    label=str(row.get("label") or row.get("value") or ""),
-                )
-                for row in rows
-            ],
+        if params.kind == "branches":
+            return await _fetch_snapshot_options(
+                db,
+                params,
+                source_id,
+                combo=COMBO_MAP[("branch", False, "zero_special")],
+                id_column=_physical_column("first_bbk_id"),
+                name_column=_physical_column("first_bbk_nm"),
+            )
+        combo = COMBO_MAP[("org", False, params.org_type)]
+        return await _fetch_snapshot_options(
+            db,
+            params,
+            source_id,
+            combo=combo,
+            id_column=_physical_column("org_id", combo),
+            name_column=_physical_column("org_nm", combo),
         )
 
 
