@@ -832,7 +832,8 @@ def test_selected_columns_exist_in_table_ddl():
 
 
 @pytest.mark.asyncio
-async def test_dates_aggregate_rows_and_filter_source_month_limit(env):
+async def test_dates_return_latest_snapshot_only(env):
+    """日期接口只返回最近一个有数据的日期：一次主键前缀点查，不扫历史范围。"""
     env.raw.executemany(
         "INSERT INTO swe_rm_claw_list_ind_stat "
         "(dw_dat_dt, source_id, rpt_combo, job_type) "
@@ -844,12 +845,31 @@ async def test_dates_aggregate_rows_and_filter_source_month_limit(env):
             ("2026-09-21", "OTHER"),
         ],
     )
-    dates = await service().get_dates("S", "2026-09", limit=1)
-    assert dates.latest_ready_prt_dt.isoformat() == "2026-09-20"
-    assert len(dates.items) == 1
-    assert dates.items[0].row_total == 2
+    queries = []
+    env.raw.set_trace_callback(queries.append)
+    dates = await service().get_dates("S")
+    # 最近有数据的日期跨月取，不被 month 限制
+    assert dates.latest_ready_prt_dt.isoformat() == "2026-10-01"
+    assert [item.prt_dt.isoformat() for item in dates.items] == ["2026-10-01"]
+    # 日期列表不再统计当天行数，精确行数用 /status 核对
+    assert dates.items[0].row_total == 0
     assert dates.items[0].status == "ready"
     assert dates.items[0].loaded_at is None
+    assert dates.items[0].stat_start_dt.isoformat() == "2026-10-01"
+    assert dates.items[0].stat_end_dt.isoformat() == "2026-10-01"
+    probe_sql = [sql for sql in queries if "ORDER BY dw_dat_dt DESC" in sql]
+    assert probe_sql
+    for sql in probe_sql:
+        # 不能回到范围扫描 + 分组排序的慢路径
+        assert "GROUP BY dw_dat_dt" not in sql
+        assert "MIN(" not in sql and "MAX(" not in sql
+        assert sql.rstrip().upper().endswith("LIMIT 1")
+    # month 把扫描范围收窄到该月，取月内最近一天
+    scoped = await service().get_dates("S", "2026-09")
+    assert [item.prt_dt.isoformat() for item in scoped.items] == ["2026-09-20"]
+    # 该月没有数据时返回空，不回退到其它月份
+    absent = await service().get_dates("S", "2026-08")
+    assert absent.items == [] and absent.latest_ready_prt_dt is None
     empty = await service().get_dates("ABSENT")
     assert empty.items == [] and empty.latest_ready_prt_dt is None
 

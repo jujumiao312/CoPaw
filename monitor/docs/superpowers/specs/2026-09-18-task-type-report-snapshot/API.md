@@ -26,7 +26,7 @@
 | `GET /task-type` | 主查询（九种组合、三类任务） | `GET /task-type-report` |
 | `GET /task-type/export` | 全量 XLSX 导出 | `GET /task-type-report/export` |
 | `GET /task-type/options` | 分行/支行/技能下拉选项 | `GET /task-type-report/options` |
-| `GET /task-type/dates` | 可用跑数日期与行数 | 新增 |
+| `GET /task-type/dates` | 最近一个有快照的日期（单行点查） | 新增 |
 | `GET /task-type/status` | 快照存在性与九组合行数核对 | 新增 |
 
 落盘表 2026-11-23 迭代新增 5 列（权威定义仍以 `schema.py` 为准）：
@@ -253,19 +253,48 @@
 
 ## 6. 日期 GET /task-type/dates
 
-参数：`month`（可选 `YYYY-MM`）、`limit`（1..90，默认 30）。返回按 `prt_dt` 倒序的批次列表：
+参数：`month`（可选 `YYYY-MM`；指定时只看该月）。`limit` 已废弃（仅做 1..90 兼容校验，不影响结果）。
+返回最近**一个**有快照的日期：
 
 ```json
 {
   "source_id": "RMASSIST",
   "latest_ready_prt_dt": "2026-09-17",
   "items": [
-    {"prt_dt": "2026-09-17", "status": "ready", "row_total": 576123,
+    {"prt_dt": "2026-09-17", "status": "ready", "row_total": 0,
      "stat_start_dt": "2026-09-01", "stat_end_dt": "2026-09-17",
      "loaded_at": null}
   ]
 }
 ```
+
+实现：**一次主键前缀点查**，不扫历史范围。
+
+```sql
+-- 缺省
+SELECT dw_dat_dt AS prt_dt FROM swe_rm_claw_list_ind_stat
+WHERE source_id = ? ORDER BY dw_dat_dt DESC LIMIT 1;
+-- month=2026-11（扫描范围收窄到该月半开区间）
+SELECT dw_dat_dt AS prt_dt FROM swe_rm_claw_list_ind_stat
+WHERE source_id = ? AND dw_dat_dt >= ? AND dw_dat_dt < ?
+ORDER BY dw_dat_dt DESC LIMIT 1;
+```
+
+`source_id` 是主键第二列，所以 **不能** 写成
+`WHERE source_id = ? ... GROUP BY dw_dat_dt, source_id ORDER BY dw_dat_dt DESC LIMIT n`：
+它无法靠 `LIMIT` 提前结束，会退化成整索引扫描 + 临时表排序，是页面加载的慢 SQL 主因
+（本地同构数据：43ms → 0ms）。带上 `ORDER BY dw_dat_dt DESC LIMIT 1` 后
+沿主键索引反向扫、命中第一个 `source_id` 匹配行就停。
+
+语义与前端用法（重要）：
+
+- 前端只用两个信息：`latest_ready_prt_dt`（默认日期）、结果起点（`items[0].prt_dt`）。
+- **不再返回历史日期列表，因此不再把「有数据空缺的日期」置灰**；用户选到断档日时，
+  报表接口返回 404 `report_snapshot_not_found` → 页面展示「暂无出仓数据」空态。
+- 仍会置灰「晚于最近快照日、早于 T-1」的日期（它们本来就没数据）。
+- 日期列表**不统计行数**，`row_total` 恒为 `0`；需要精确行数用 `GET /task-type/status`。
+- 指定 `month` 时只看该月；该月无快照则 `items` 为空、`latest_ready_prt_dt` 为 `null`
+  （不返回 404，也不回退到其它月份）。
 
 ## 7. 状态 GET /task-type/status
 
@@ -290,8 +319,10 @@
 1. URL：`/api/monitor/cron/task-type-report` → `/api/monitor/report/task-type`，
    导出与选项同理；请求头不变。
 2. 日期：把 `start_date`/`end_date` 改为只传 `end_date`（跑数日期），
-   日期选择器数据源换成 `/task-type/dates`（默认选 `latest_ready_prt_dt`，仍以 T-1 为上限）。
-   返回的全部 `items[].prt_dt` 都是有快照的日期，不再按 `status` 过滤；90 个日期窗口之前仍允许查询。
+   日期选择器数据源换成 `/task-type/dates`（只返回最近一个有数据的日期，
+   用它定默认日期并禁掉晚于它的日期，仍以 T-1 为上限）。
+   `/dates` 不再返回历史日期列表，**不再把断档日置灰**：选到无数据的日期时，
+   报表接口返回 404 → 展示「暂无出仓数据」空态。`limit` 参数已废弃，可继续传（不影响结果）。
 3. 响应：行字段不变；如需提示“落盘口径”，读 `consistency` / `warnings` / `batch`。
 4. 机构筛选：按 3.4 的矩阵限制可选范围（例如总体汇总不允许选分行）。支行维度新增「支行类型」
    筛选器（零专 / 综合，无「全部」、默认零专），切类型时同时改支行下拉

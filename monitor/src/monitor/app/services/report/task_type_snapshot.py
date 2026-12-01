@@ -278,6 +278,34 @@ def _stat_window(prt_dt: date) -> dict:
     }
 
 
+async def _latest_prt_dt(
+    db, source_id: str, month: str | None = None
+) -> date | None:
+    """最近一个有快照的日期。
+
+    ``ORDER BY dw_dat_dt DESC LIMIT 1`` 沿主键索引反向扫，命中第一个
+    ``source_id`` 匹配的条目就停。不要写成 ``MAX(dw_dat_dt) WHERE source_id = %s``
+    或 ``GROUP BY dw_dat_dt``：``source_id`` 是主键第二列，这类写法都退化为
+    整索引范围扫描 + 排序，且 ``LIMIT`` 无法提前结束（原 /dates 的慢 SQL）。
+    指定 month 时把扫描范围收窄到该月半开区间。
+    """
+    clauses = ["source_id = %s"]
+    values: list = [source_id]
+    if month:
+        start, stop = _month_bounds(month)
+        clauses.append("dw_dat_dt >= %s")
+        values.append(start)
+        clauses.append("dw_dat_dt < %s")
+        values.append(stop)
+    row = await db.fetch_one(
+        f"SELECT dw_dat_dt AS prt_dt FROM {SNAPSHOT_TABLE} "
+        f"WHERE {' AND '.join(clauses)} "
+        "ORDER BY dw_dat_dt DESC LIMIT 1",
+        tuple(values),
+    )
+    return _as_date(row.get("prt_dt")) if row else None
+
+
 async def _load_batch(db, prt_dt: date, source_id: str) -> dict | None:
     batch = await db.fetch_one(
         f"SELECT {BATCH_COLUMNS} FROM {SNAPSHOT_TABLE} "
@@ -816,45 +844,36 @@ class TaskTypeSnapshotService:
         )
 
     async def get_dates(
-        self, source_id: str, month: str | None = None, limit: int = 30
+        self, source_id: str, month: str | None = None
     ) -> SnapshotDatesResponse:
-        """可用跑数日期，按日期倒序，供前端默认选最新就绪批次。"""
+        """最近一个有快照的跑数日期；前端只用它做默认选中日。
+
+        不再返回历史日期列表，也不再统计行数：前端只用
+        ``latest_ready_prt_dt`` 定默认日期，以及用结果起点禁掉
+        「晚于最近快照日、早于 T-1」的空日期；选到断档日由报表接口
+        返回 404 空态。因此整个接口只做一次主键前缀点查。
+        """
         db = report_db()
-        clauses = ["source_id = %s"]
-        values: list = [source_id]
-        if month:
-            start, stop = _month_bounds(month)
-            clauses.append("dw_dat_dt >= %s")
-            values.append(start)
-            clauses.append("dw_dat_dt < %s")
-            values.append(stop)
-        rows = await db.fetch_all(
-            f"SELECT {BATCH_COLUMNS} FROM {SNAPSHOT_TABLE} "
-            f"WHERE {' AND '.join(clauses)} "
-            "GROUP BY dw_dat_dt, source_id "
-            "ORDER BY dw_dat_dt DESC LIMIT %s",
-            tuple(values + [limit]),
-        )
-        items = []
-        for row in rows:
-            row_prt_dt = _as_date(row.get("prt_dt"))
-            window = _stat_window(row_prt_dt) if row_prt_dt else {}
-            items.append(
-                SnapshotDateItem(
-                    prt_dt=row_prt_dt,
-                    status=str(row.get("status") or ""),
-                    stat_start_dt=_as_date(window.get("stat_start_dt")),
-                    stat_end_dt=_as_date(window.get("stat_end_dt")),
-                    row_total=_int(row.get("row_total")),
-                    loaded_at=row.get("loaded_at"),
-                )
+        latest = await _latest_prt_dt(db, source_id, month)
+        if latest is None:
+            return SnapshotDatesResponse(
+                source_id=source_id, latest_ready_prt_dt=None, items=[]
             )
-        latest = next(
-            (item.prt_dt for item in items if item.status.lower() == "ready"),
-            None,
-        )
+        window = _stat_window(latest)
         return SnapshotDatesResponse(
-            source_id=source_id, latest_ready_prt_dt=latest, items=items
+            source_id=source_id,
+            latest_ready_prt_dt=latest,
+            items=[
+                SnapshotDateItem(
+                    prt_dt=latest,
+                    status="ready",
+                    stat_start_dt=_as_date(window["stat_start_dt"]),
+                    stat_end_dt=_as_date(window["stat_end_dt"]),
+                    # 日期列表不再统计行数；精确行数用 /status 核对。
+                    row_total=0,
+                    loaded_at=None,
+                )
+            ],
         )
 
     async def get_status(

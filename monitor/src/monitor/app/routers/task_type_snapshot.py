@@ -214,10 +214,16 @@ async def task_type_snapshot_options(
 
 def dates_params(
     month: str | None = Query(
-        default=None, description="月份 YYYY-MM，缺省返回最近批次"
+        default=None, description="月份 YYYY-MM，缺省返回最近一个有数据的日期"
     ),
-    limit: int = Query(default=30, ge=1, le=90),
-) -> tuple[str | None, int]:
+    limit: int = Query(
+        default=30,
+        ge=1,
+        le=90,
+        description="已废弃：接口只返回最近一个有数据的日期，仅做兼容校验",
+    ),
+) -> str | None:
+    """日期接口入参；只返回 month，limit 仅做兼容校验（不再影响结果）。"""
     if month is not None and not MONTH_PATTERN.fullmatch(month):
         raise _validation_error(
             [
@@ -229,22 +235,21 @@ def dates_params(
                 }
             ]
         )
-    return month, limit
+    return month
 
 
 @router.get("/task-type/dates", response_model=SnapshotDatesResponse)
 async def task_type_snapshot_dates(
-    params: Annotated[tuple[str | None, int], Depends(dates_params)],
+    month: Annotated[str | None, Depends(dates_params)],
     source_id: Annotated[ReportSource, Header(alias="X-Source-Id")],
     service: Annotated[
         TaskTypeSnapshotService, Depends(get_task_type_snapshot_service)
     ],
 ) -> SnapshotDatesResponse:
-    """可用跑数日期，供前端默认选中最新就绪批次。"""
-    month, limit = params
+    """最近一个有快照的跑数日期，供前端默认选中。"""
     async with report_errors():
         return await asyncio.wait_for(
-            service.get_dates(source_id, month, limit),
+            service.get_dates(source_id, month),
             timeout=REPORT_TIMEOUT_SECONDS,
         )
 
