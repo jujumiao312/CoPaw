@@ -84,8 +84,16 @@ def snapshot_dimensions(
     skill_detail: bool = Query(
         default=False, description="按技能 ID 展开指标"
     ),
+    org_type: str = Query(
+        default="zero_special", description="支行类型：zero_special/frs"
+    ),
 ) -> dict:
-    return {"group_by": group_by, "skill_detail": skill_detail, **filters}
+    return {
+        "group_by": group_by,
+        "skill_detail": skill_detail,
+        "org_type": org_type,
+        **filters,
+    }
 
 
 def snapshot_params(
@@ -99,9 +107,6 @@ def snapshot_params(
     first_bbk_name: str | None = Query(default=None, max_length=256),
     org_id: str | None = Query(default=None, max_length=64),
     org_name: str | None = Query(default=None, max_length=256),
-    org_type: str = Query(
-        default="zero_special", description="支行类型：zero_special/frs"
-    ),
 ) -> SnapshotReportParams:
     try:
         return SnapshotReportParams(
@@ -112,7 +117,6 @@ def snapshot_params(
             first_bbk_name=first_bbk_name,
             org_id=org_id,
             org_name=org_name,
-            org_type=org_type,
         )
     except ValidationError as exc:
         raise _validation_error(exc.errors(include_context=False)) from exc

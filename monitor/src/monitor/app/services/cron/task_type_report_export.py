@@ -114,6 +114,56 @@ def missing_metrics(task_type: str) -> set[str]:
     return missing
 
 
+def _missing_columns(
+    group_by: str,
+    skill_detail: bool,
+    task_type: str,
+    snapshot: bool,
+    advanced: bool,
+) -> set[str]:
+    """该维度/任务类型/能力集下不导出的指标列。"""
+    missing = missing_metrics(task_type)
+    if not snapshot or not advanced:
+        # 在线接口与表未升级时都不产这两个新增指标。
+        missing.update(("new_task_manager_count", "total_execute_job"))
+        return missing
+    if skill_detail or group_by == "skill":
+        missing.update(("skill_count", "permission_manager_count"))
+    if group_by == "overall":
+        missing.update(("new_task_manager_count", "total_execute_job"))
+    if skill_detail:
+        missing.add("new_task_manager_count")
+    if task_type != "push_plan":
+        missing.add("total_execute_job")
+    return missing
+
+
+def _metric_columns(
+    group_by: str, snapshot: bool
+) -> list[tuple[str, str]]:
+    """指标列顺序；客户经理/技能维度用活跃、暂停任务数替掉三个人数列。"""
+    metrics = list(METRIC_COLUMNS)
+    if snapshot and group_by in ("manager", "skill"):
+        metrics[1:4] = MANAGER_TASK_COLUMNS
+    return metrics
+
+
+def _relabel_frs_org(
+    labels: list[tuple[str, str]],
+    group_by: str,
+    snapshot: bool,
+    org_type: str,
+    advanced: bool,
+) -> list[tuple[str, str]]:
+    """综合支行组合（表已升级）时把网点表头改成综合支行。"""
+    if not (snapshot and advanced and org_type == "frs" and group_by == "org"):
+        return labels
+    return [
+        (field, FRS_ORG_LABELS.get(field, label))
+        for field, label in labels
+    ]
+
+
 def column_labels(
     group_by: str,
     skill_detail: bool,
@@ -132,36 +182,23 @@ def column_labels(
     if skill_detail:
         fields.extend(SKILL_COLUMNS)
     fields.append("task_type_name")
-    missing = missing_metrics(task_type)
-    metrics = list(METRIC_COLUMNS)
-    if not advanced:
-        missing.update(("new_task_manager_count", "total_execute_job"))
-    if snapshot:
-        if skill_detail or group_by == "skill":
-            missing.update(("skill_count", "permission_manager_count"))
-        if group_by in ("manager", "skill"):
-            # 客户经理/技能维度用当前活跃/暂停任务数替换
-            # 有权限/有推送/活跃客户经理人数三个指标。
-            metrics[1:4] = MANAGER_TASK_COLUMNS
-        if group_by == "overall":
-            missing.update(("new_task_manager_count", "total_execute_job"))
-        if skill_detail:
-            missing.add("new_task_manager_count")
-        if task_type != "push_plan":
-            missing.add("total_execute_job")
-    else:
-        # 在线接口不产这两个新增指标。
-        missing.update(("new_task_manager_count", "total_execute_job"))
-    fields.extend(field for field, _ in metrics if field not in missing)
+    missing = _missing_columns(
+        group_by, skill_detail, task_type, snapshot, advanced
+    )
+    fields.extend(
+        field
+        for field, _ in _metric_columns(group_by, snapshot)
+        if field not in missing
+    )
     if snapshot:
         fields.extend(COMMON_METRIC_FIELDS)
-    labels = [(field, LABELS[field]) for field in fields]
-    if snapshot and advanced and org_type == "frs" and group_by == "org":
-        labels = [
-            (field, FRS_ORG_LABELS.get(field, label))
-            for field, label in labels
-        ]
-    return labels
+    return _relabel_frs_org(
+        [(field, LABELS[field]) for field in fields],
+        group_by,
+        snapshot,
+        org_type,
+        advanced,
+    )
 
 
 def _cell(sheet, value, percentage=False):

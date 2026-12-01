@@ -801,6 +801,49 @@ def _row_dimensions(record: dict, dims: tuple[str, ...]) -> dict:
     )
 
 
+def _permission_count(
+    record: dict,
+    combo: str,
+    dims: tuple[str, ...],
+    advanced: bool,
+    permission_counts: dict | None,
+) -> int | None:
+    """有权限客户经理人数：客户经理/技能行不产出。
+
+    表已升级读 ``auth_manager_cnt``；未升级回退实时统计结果。
+    """
+    if "user_id" in dims or "skill_id" in dims:
+        return None
+    if advanced:
+        return _int(record.get("auth_manager_cnt"))
+    return _int((permission_counts or {}).get(_permission_key(record, combo)))
+
+
+def _new_task_manager_count(
+    record: dict, combo: str, dims: tuple[str, ...], advanced: bool
+) -> int | None:
+    """有推送任务客户经理人数：仅分行/支行汇总且表已升级时产出。"""
+    if not advanced or combo == "overall":
+        return None
+    if "user_id" in dims or "skill_id" in dims:
+        return None
+    return _optional_int(record.get("new_task_manager_cnt"))
+
+
+def _total_execute_job(
+    record: dict, combo: str, task_type: str, advanced: bool
+) -> int | None:
+    """总推送任务数：仅 push_plan 有值，overall 不对外暴露。"""
+    if not advanced or combo == "overall" or task_type != "push_plan":
+        return None
+    return _int(record.get("total_execute_job"))
+
+
+def _optional_by(record: dict, field: str, enabled: bool) -> int | None:
+    """enabled 时按 schema 还原源值，否则置 null。"""
+    return _optional_int(record.get(field)) if enabled else None
+
+
 def _to_row(
     record: dict,
     combo: str,
@@ -817,41 +860,25 @@ def _to_row(
     has_user = "user_id" in dims
     has_skill = "skill_id" in dims
     task_type = str(record.get("task_type") or "")
-    if has_skill or has_user:
-        permission_manager_count = None
-    elif advanced:
-        permission_manager_count = _int(record.get("auth_manager_cnt"))
-    else:
-        permission_manager_count = _int(
-            (permission_counts or {}).get(_permission_key(record, combo))
-        )
     return TaskTypeReportRow(
         **_row_dimensions(record, dims),
         **_common_metrics(record),
         task_type=task_type,
         task_type_name=TASK_TYPE_LABELS.get(task_type, task_type),
         skill_count=None if has_skill else _int(record.get("skill_cnt")),
-        permission_manager_count=permission_manager_count,
-        new_task_manager_count=(
-            None
-            if not advanced or has_skill or has_user or combo == "overall"
-            else _optional_int(record.get("new_task_manager_cnt"))
+        permission_manager_count=_permission_count(
+            record, combo, dims, advanced, permission_counts
         ),
-        active_manager_count=(
-            None
-            if has_user
-            else _optional_int(record.get("active_manager_cnt"))
+        new_task_manager_count=_new_task_manager_count(
+            record, combo, dims, advanced
         ),
-        active_task_count=(
-            _optional_int(record.get("active_job_cnt")) if has_user else None
+        active_manager_count=_optional_by(
+            record, "active_manager_cnt", not has_user
         ),
-        paused_task_count=(
-            _optional_int(record.get("paused_job_cnt")) if has_user else None
-        ),
-        total_execute_job=(
-            None
-            if not advanced or combo == "overall" or task_type != "push_plan"
-            else _int(record.get("total_execute_job"))
+        active_task_count=_optional_by(record, "active_job_cnt", has_user),
+        paused_task_count=_optional_by(record, "paused_job_cnt", has_user),
+        total_execute_job=_total_execute_job(
+            record, combo, task_type, advanced
         ),
         suc_execute_job=_int(record.get("suc_execute_job")),
         read_tasks=_int(record.get("read_tasks")),
